@@ -53,6 +53,9 @@ class CHeaderExporter:
             Apply an additional address offset to instance definitions.
         testcase: bool
             Generate a testcase C file
+        separate_files: bool
+            If set, each top-level block will be exported to a separate header file.
+            The file name will be derived from the block's hierarchical path.
         """
         # If it is the root node, skip to top addrmap
         if isinstance(node, RootNode):

@@ -122,6 +122,16 @@ class Exporter(ExporterSubcommandPlugin):
             """
         )
 
+        arg_group.add_argument(
+            "--separate-files",
+            action="store_true",
+            default=False,
+            help="""
+            Generate separate header files for each register instead of 
+            combining all registers into a single file
+            """
+        )
+
     def do_export(self, top_node: 'AddrmapNode', options: 'argparse.Namespace') -> None:
         std_name = options.std or self.cfg['std'] or "latest"
         std = CStandard[std_name]
@@ -148,4 +158,5 @@ class Exporter(ExporterSubcommandPlugin):
             instantiate=options.instantiate,
             inst_offset=options.inst_offset,
             testcase=options.testcase,
+            separate_files=options.separate_files
         )

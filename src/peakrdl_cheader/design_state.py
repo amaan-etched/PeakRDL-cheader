@@ -65,3 +65,6 @@ class DesignState:
 
         self.testcase: bool
         self.testcase = kwargs.pop("testcase", False)
+
+        self.separate_files: bool
+        self.separate_files = kwargs.pop("separate_files", False)

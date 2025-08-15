@@ -1,4 +1,4 @@
-from typing import TextIO, Set, Optional, List, Union
+from typing import TextIO, Set, Optional, List, Union, Iterable
 import os
 import re
 
@@ -19,8 +19,52 @@ class HeaderGenerator(RDLListener):
         self.defined_namespace: Set[str]
         self.defined_namespace = set()
         self.indent_level = 0
+        self.blk_node: Optional[AddressableNode] = None
 
     def run(self, path: str, top_nodes: List[Union[AddrmapNode, MemNode, RegfileNode]]) -> None:
+        
+        if not self.ds.separate_files:
+            self._generate_single_file(path, top_nodes)
+            return
+        
+        # Generate a separate file for each top-level node
+        self.run_separate_files(path, top_nodes);
+
+    def run_separate_files(self, path: str, top_nodes: List[Union[AddrmapNode, MemNode, RegfileNode]]) -> None:
+        # raise NotImplementedError("Separate file generation is not implemented yet")
+
+        is_umbrella = path.lower().endswith(".h")
+        output_dir = os.path.dirname(path)
+        output_dir = output_dir or "."
+        os.makedirs(output_dir, exist_ok=True)
+
+        generated: List[str] = []
+
+        for node in top_nodes:
+            if not isinstance(node, AddressableNode):
+                continue
+            
+            self.root_node = node
+            top_name = self.get_struct_name(node)
+            top_path = os.path.join(output_dir, f"{self._cleanup_fname(top_name)}.h")
+            self._generate_block_file(top_path, node)
+            generated.append(top_path)
+
+            for blk in self._iter_descendant_blocks(node):
+                typedef_name = self.get_struct_name(blk)
+                out_path = os.path.join(output_dir, f"{self._cleanup_fname(typedef_name)}.h")
+                self._generate_block_file(out_path, blk)
+                generated.append(out_path)
+
+        if is_umbrella:
+            guard = re.sub(r"[^\w]", "_", os.path.basename(path)).upper()
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f"#ifndef {guard}\n#define {guard}\n\n")
+                for inc in sorted(os.path.basename(p) for p in generated):
+                    f.write(f'#include "{inc}"\n')
+                f.write("\n#endif\n")
+
+    def _generate_single_file(self, path: str, top_nodes: List[Union[AddrmapNode, MemNode, RegfileNode]]) -> None:
         with open(path, "w", encoding='utf-8') as f:
             self.f = f
 
@@ -63,6 +107,102 @@ class HeaderGenerator(RDLListener):
 
             # Ensure newline before EOF
             f.write("\n")
+        
+    def _generate_block_file(self, path: str, block: Union[AddrmapNode, MemNode, RegfileNode]) -> None:
+        """Generate a single file for a block-like node."""
+
+        # Per-file reset
+        self.defined_namespace = set()
+        self.blk_node = block
+
+        with open(path, "w", encoding="utf-8") as f:
+            self.f = f
+
+            context = {
+                "ds": self.ds,
+                "header_guard_def": re.sub(r"[^\w]", "_", os.path.basename(path)).upper(),
+                "top_nodes": [block],  # template expects a list
+                "get_struct_name": utils.get_struct_name,
+            }
+
+            # Header
+            template = self.ds.jj_env.get_template("header.h")
+            template.stream(context).dump(f)
+            f.write("\n")
+
+            # Include child block headers (descendants)
+            seen_files = set()
+            for c in self._iter_descendant_blocks(block):
+                tname = self.get_struct_name(c)                 # stable against self.root_node
+                inc = f"{self._cleanup_fname(tname)}.h"
+                if inc in seen_files:
+                    continue
+                seen_files.add(inc)
+                f.write(f'#include "{inc}"\n')
+            if seen_files:
+                f.write("\n")
+
+            # Walk ONLY this block
+            RDLWalker().walk(block, self)
+
+            # Optional instance define for this block
+            if self.ds.instantiate:
+                f.write("\n// Instances\n")
+                addr = block.raw_absolute_address + self.ds.inst_offset
+                type_name = utils.get_struct_name(self.ds, self.root_node, block)
+                if block.array_dimensions:
+                    if len(block.array_dimensions) > 1:
+                        block.env.msg.fatal(
+                            "C header generator does not support instance defines for "
+                            f"multi-dimensional arrays: {block.inst_name}{block.array_dimensions}",
+                            block.inst.inst_src_ref,
+                        )
+                    f.write(f"#define {block.inst_name} ((volatile {type_name} *){addr:#x}UL)\n")
+                else:
+                    f.write(f"#define {block.inst_name} (*(volatile {type_name} *){addr:#x}UL)\n")
+
+            # Footer
+            template = self.ds.jj_env.get_template("footer.h")
+            template.stream(context).dump(f)
+            f.write("\n")
+
+        self.blk_node = None
+
+
+    ###### HELPER FUNCTIONS ######
+
+    def _cleanup_fname(self, s: str) -> str:
+        """Cleanup a filename to be suitable for C header guard."""
+        return re.sub(r"[^\w]", "_", s)
+    
+    def _mem_has_vregs(self, mem: MemNode) -> bool:
+        for _ in mem.registers():
+            return True
+        return False
+    
+    def _is_block(self, node: AddressableNode) -> bool:
+        # Block = addrmap/regfile, or mem that contains virtual registers
+        if isinstance(node, RegNode):
+            return False
+        if isinstance(node, MemNode):
+            return self._mem_has_vregs(node)
+        return True
+    
+    def _iter_descendant_blocks(self, root: AddressableNode) -> Iterable[AddressableNode]:
+        stack = [root]
+        seen: Set[str] = set()
+        while stack:
+            n = stack.pop()
+            node_path = n.get_path()
+            if node_path in seen:
+                continue
+            seen.add(node_path)
+            for c in n.children():
+                if not isinstance(c, AddressableNode):
+                    continue
+                if self._is_block(c):
+                    yield c
+                stack.append(c)
 
     def push_indent(self) -> None:
         self.indent_level += 1
@@ -74,7 +214,6 @@ class HeaderGenerator(RDLListener):
         if self.indent_level:
             self.f.write("    " * self.indent_level)
         self.f.write(s)
-
 
     def get_node_prefix(self, node: AddressableNode) -> str:
         return utils.get_node_prefix(self.ds, self.root_node, node)
@@ -90,13 +229,12 @@ class HeaderGenerator(RDLListener):
             return
 
         if regwidth > 64:
-            # TODO: add support for this
             self.root_node.env.msg.fatal(
                 "C header bit-fields for registers wider than 64-bits is not supported yet",
                 fields[0].parent.inst.inst_src_ref
             )
 
-        self.write("struct __attribute__ ((__packed__)) {\n")
+        self.write("struct {\n")
         self.push_indent()
 
         if self.ds.bitfield_order_ltoh:
@@ -206,6 +344,10 @@ class HeaderGenerator(RDLListener):
         if isinstance(node, (RegNode, MemNode)):
             # Registers and Mem handled elsewhere
             return
+        
+        # In separate-files mode, only generate the current file's root block typedef.
+        if self.ds.separate_files and self.blk_node is not None and node is not self.blk_node:
+            return
 
         self.write_block(node)
 
@@ -217,6 +359,9 @@ class HeaderGenerator(RDLListener):
         else:
             has_vregs = False
 
+        if self.ds.separate_files and self.blk_node is not None and node is not self.blk_node:
+            if has_vregs:
+                return
 
         if has_vregs:
             # Contains virtual registers.
@@ -233,7 +378,7 @@ class HeaderGenerator(RDLListener):
 
         self.write(f"\n// {self.get_friendly_name(node)}\n")
 
-        self.write("typedef struct __attribute__ ((__packed__)) {\n")
+        self.write("typedef struct {\n")
         self.push_indent()
 
         width = utils.roundup_pow2(node.get_property("memwidth"))
@@ -255,7 +400,7 @@ class HeaderGenerator(RDLListener):
 
         self.write(f"\n// {self.get_friendly_name(node)}\n")
 
-        self.write("typedef struct __attribute__ ((__packed__)) {\n")
+        self.write("typedef struct {\n")
         self.push_indent()
 
         current_offset = 0
